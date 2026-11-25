@@ -314,7 +314,7 @@ def count_repos(language: str | None = None) -> dict:
     return {"count": rows[0]["n"]}
 
 
-def list_repos(language: str | None = None) -> dict:
+def list_repo_names(language: str | None = None) -> dict:
     if language:
         rows = query_db(
             "SELECT name FROM repos WHERE language = ? COLLATE NOCASE", (language,))
@@ -379,7 +379,7 @@ def compare_repos(name_a: str, name_b: str) -> dict:
 
 AVAILABLE_TOOLS = {
     "count_repos": count_repos,
-    "list_repos": list_repos,
+    "list_repos": list_repo_names,
     "language_breakdown": language_breakdown,
     "repo_detail": repo_detail,
     "find_repos": find_repos,
