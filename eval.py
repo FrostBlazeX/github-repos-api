@@ -4,7 +4,7 @@ BASE = "http://127.0.0.1:8000"
 
 # Each case: a question, and a fact the correct answer MUST contain.
 CASES = [
-    {"q": "How many repositories do I have in total?", "must_contain": "13"},
+    {"q": "How many repositories do I have in total?", "must_contain": "18"},
     {"q": "Which of my repositories are written in Python?",
         "must_contain": "expense-tracker"},
     {"q": "List my TypeScript repositories.", "must_contain": "portfolio"},

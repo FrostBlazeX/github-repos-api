@@ -697,8 +697,10 @@ def multi_agent_events(q: str, max_turns: int = 6):
         outcome = "answered" if state["answer"] else "degraded"
         answer = state["answer"] or "Stopped: hit the turn limit."
         yield sse("step", {"id": "synthesize", "status": "started"})
-        yield sse("step", {"id": "synthesize", "status": "completed",
-                           "outcome": outcome})
+        if state["answer"]:
+            yield sse("step", {"id": "synthesize", "status": "completed", "outcome": "passed"})
+        else:
+            yield sse("step", {"id": "synthesize", "status": "failed"})
         yield sse("answer", {"question": q, "answer": answer,
                              "sources": state["sources"], "outcome": outcome})
         yield sse("done", {"outcome": outcome})
