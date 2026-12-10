@@ -175,3 +175,5 @@ datastore, opt-in planning, session memory, a response cache, input/output
 guardrails, schema-enforced structured output, distributed tracing for
 latency/token/cost, a blocking evaluation gate in CI, and free-tier cloud
 deployment with managed secrets.
+
+print(graph.get_graph().draw_mermaid())

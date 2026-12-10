@@ -1,3 +1,4 @@
+from fastapi.responses import StreamingResponse
 import os
 import sqlite3
 import pandas as pd
@@ -11,6 +12,9 @@ from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
 import json
+import operator
+from typing import TypedDict, Annotated, Optional
+from langgraph.graph import StateGraph, START, END
 
 
 load_dotenv()
@@ -392,14 +396,14 @@ TOOLS = [
         "name": "count_repos",
         "description": "Count repositories, optionally filtered by programming language.",
         "parameters": {"type": "object", "properties": {
-            "language": {"type": "string", "description": "Language to filter by, e.g. 'Python'. Omit for all."}
+            "language":  {"type": ["string", "null"], "description": "Language to filter by. Omit for any."},
         }},
     }},
     {"type": "function", "function": {
         "name": "list_repos",
         "description": "List repository names, optionally filtered by programming language.",
         "parameters": {"type": "object", "properties": {
-            "language": {"type": "string", "description": "Language to filter by. Omit for all."}
+            "language": {"type": ["string", "null"], "description": "Language to filter by. Omit for all."}
         }},
     }},
     {"type": "function", "function": {
@@ -418,8 +422,8 @@ TOOLS = [
         "name": "find_repos",
         "description": "Find repositories matching filters, sorted by stars (most first). Filter by language, by a minimum star count, or both. Omit both to get all repos ranked by stars.",
         "parameters": {"type": "object", "properties": {
-            "language": {"type": "string", "description": "Language to filter by. Omit for any."},
-            "min_stars": {"type": "integer", "description": "Only repos with at least this many stars. Omit for no star floor."}
+            "language":  {"type": ["string", "null"], "description": "Language to filter by. Omit for any."},
+            "min_stars": {"type": ["integer", "null"], "description": "Only repos with at least this many stars. Omit for no star floor."}
         }},
     }},
     {"type": "function", "function": {
@@ -626,3 +630,375 @@ def agent(request: Request, q: str, session: str | None = None,
                          metadata={"guardrail": "agent_error",
                                    "error": str(e)[:200]})
             return {"answer": answer, "degraded": True}
+
+
+# --- Multi-agent (Layer 1, step 1): streaming scaffold, STUB brain ---
+# Same SSE envelope as frost-arena-rag, so this drops into the workbench later:
+#   event: step | answer | done | error
+
+
+def sse(event: str, data: dict) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+# Stub specialists — canned returns. Real DB/analysis logic arrives in step 3.
+def _stub_retriever(state, instruction):
+    return {"specialist": "retriever",
+            "observation": {"note": "stub: would query the repos DB here"}}
+
+
+def _stub_analyst(state, instruction):
+    return {"specialist": "analyst",
+            "observation": {"note": "stub: would run RepoAnalysis here"}}
+
+
+# Stub supervisor — hardcoded route retriever -> analyst -> finish.
+# Becomes a real structured-output LLM call in step 2 (reusing make_plan's pattern).
+
+
+def _stub_supervisor(state):
+    turn = state["turns"]
+    if turn == 0:
+        return {"action": "route", "specialist": "retriever",
+                "instruction": "find repos relevant to the question"}
+    if turn == 1:
+        return {"action": "route", "specialist": "analyst",
+                "instruction": "analyse what the retriever found"}
+    return {"action": "finish",
+            "answer": "stub answer — the wiring works; brains come next."}
+
+
+def multi_agent_events(q: str, max_turns: int = 6):
+    state = {"question": q, "plan": [], "scratchpad": [],
+             "answer": None, "sources": [], "turns": 0}
+    current = "plan"
+    try:
+        yield sse("step", {"id": "plan", "status": "started"})
+
+        while state["answer"] is None and state["turns"] < max_turns:
+            decision = supervise(state)
+
+            if decision["action"] == "finish":
+                state["answer"] = decision["answer"]
+                break
+
+            spec = decision["specialist"]
+            current = spec
+            yield sse("step", {"id": "route", "status": "completed",
+                               "specialist": spec, "why": decision["instruction"]})
+            yield sse("step", {"id": spec, "status": "started"})
+            obs = SPECIALISTS[spec](state, decision["instruction"])
+            state["scratchpad"].append(obs)
+            yield sse("step", {"id": spec, "status": "completed",
+                               "outcome": "passed", "detail": obs.get("result")})
+            state["turns"] += 1
+
+        current = "synthesize"
+        outcome = "answered" if state["answer"] else "degraded"
+        answer = state["answer"] or "Stopped: hit the turn limit."
+        yield sse("step", {"id": "synthesize", "status": "started"})
+        yield sse("step", {"id": "synthesize", "status": "completed",
+                           "outcome": outcome})
+        yield sse("answer", {"question": q, "answer": answer,
+                             "sources": state["sources"], "outcome": outcome})
+        yield sse("done", {"outcome": outcome})
+
+    except Exception as e:
+        print(f"[MULTI ERR] {type(e).__name__}: {e}", flush=True)
+        yield sse("error", {"code": "internal_error", "step": current})
+
+
+@app.get("/agent/multi", dependencies=[Depends(require_api_key)])
+@limiter.limit("20/minute")
+def agent_multi(request: Request, q: str):
+    return StreamingResponse(
+        multi_agent_events(q),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+# --- Multi-agent (Layer 1, step 2): REAL supervisor ---
+# A per-turn routing decision. Same shape as make_plan: json_object, temp 0,
+# Langfuse span, fails SAFE (finish, don't loop or crash).
+# 120b plans better — swap if routing is weak
+SUPERVISOR_MODEL = "openai/gpt-oss-20b"
+SUPERVISOR_SYSTEM = (
+    "You are the SUPERVISOR of a team that answers questions about a user's GitHub "
+    "repositories. You do NOT call tools or answer yourself — you only decide the next "
+    "move. Two specialists are available:\n"
+    "- retriever: fetches real data from the repos database (counts, lists, per-language "
+    "breakdowns, details for one repo, filtered searches, comparisons).\n"
+    "- analyst: produces a structured analysis (summary, topics, difficulty) for a repo "
+    "the retriever has already found.\n\n"
+    "Given the QUESTION and the WORK SO FAR, choose ONE next action:\n"
+    '- {"action": "route", "specialist": "retriever"|"analyst", "instruction": '
+    '"<one sentence: what this specialist should do>"}\n'
+    '- {"action": "finish", "answer": "<final answer, using ONLY the work so far>"}\n\n'
+    "Route to retriever to get data you don't have yet. Route to analyst only after the "
+    "retriever has produced the repo(s) to analyse. Finish as soon as the work so far "
+    "answers the question — don't add steps a simple question doesn't need. "
+    "Respond with ONLY the JSON object."
+)
+
+
+def supervise(state: dict) -> dict:
+    """One routing decision. Fails SAFE: on error, finish rather than loop/crash."""
+    with langfuse.start_as_current_observation(as_type="span", name="supervisor") as s:
+        work = state["scratchpad"] or "nothing yet"
+        user = (f"QUESTION: {state['question']}\n\n"
+                f"WORK SO FAR: {json.dumps(work, ensure_ascii=False)}")
+        try:
+            completion = client.chat.completions.create(
+                model=SUPERVISOR_MODEL,
+                messages=[
+                    {"role": "system", "content": SUPERVISOR_SYSTEM},
+                    {"role": "user", "content": user},
+                ],
+                response_format={"type": "json_object"},
+                temperature=0,
+            )
+            decision = json.loads(
+                completion.choices[0].message.content or "{}")
+            s.update(input={"turn": state["turns"]}, output=decision)
+
+            if (decision.get("action") == "route"
+                    and decision.get("specialist") in SPECIALISTS):
+                return decision
+            if decision.get("action") == "finish":
+                return decision
+            # malformed -> finish safely
+            return {"action": "finish",
+                    "answer": decision.get("answer") or "I couldn't decide how to proceed."}
+        except Exception as e:
+            s.update(metadata={"supervisor_error": str(e)[:200]})
+            return {"action": "finish",
+                    "answer": "Sorry, I hit an error deciding how to answer."}
+
+
+def run_retriever(state, instruction, max_steps=4):
+    """Real retriever: a bounded tool-calling loop over the repos DB.
+    Reuses your TOOLS / AVAILABLE_TOOLS. Nested tool spans show in Langfuse."""
+    with langfuse.start_as_current_observation(
+            as_type="span", name="specialist:retriever") as sp:
+        messages = [
+            {"role": "system", "content":
+             "You fetch facts about the user's GitHub repositories using the tools. "
+             "The tools already operate on THIS user's own repositories in a local database — "
+             "there is no other user, and you NEVER need a username, account, or any identifier. "
+             "Never ask the user for information; you already have everything via the tools. "
+             "To find the most or least popular repo, call find_repos (it returns all repos "
+             "sorted by stars, highest first) and take the top result. Use tools to get real "
+             "data — never guess. When you have the answer, state it in one concise sentence."},
+            {"role": "user", "content": instruction},
+        ]
+        used = []
+        for _ in range(max_steps):
+            completion = client.chat.completions.create(
+                model="openai/gpt-oss-20b", messages=messages, tools=TOOLS)
+            msg = completion.choices[0].message
+            if not msg.tool_calls:                       # done -> real result
+                obs = {"specialist": "retriever",
+                       "result": msg.content, "tools_used": used}
+                sp.update(input={"instruction": instruction}, output=obs)
+                return obs
+            messages.append({
+                "role": "assistant", "content": msg.content or "",
+                "tool_calls": [{"id": c.id, "type": "function",
+                                "function": {"name": c.function.name,
+                                             "arguments": c.function.arguments or "{}"}}
+                               for c in msg.tool_calls]})
+            for call in msg.tool_calls:
+                fn = AVAILABLE_TOOLS.get(call.function.name)
+            try:
+                args = json.loads(call.function.arguments or "{}")
+                with langfuse.start_as_current_observation(
+                        as_type="span", name=f"tool:{call.function.name}") as tsp:
+                    result = (fn(**args) if fn
+                              else {"error": f"unknown tool {call.function.name}"})
+                    tsp.update(input=args, output=result)
+            except Exception as e:
+                result = {
+                    "error": f"tool {call.function.name} failed: {str(e)[:120]}"}
+            used.append(call.function.name)
+            messages.append({"role": "tool", "tool_call_id": call.id,
+                             "content": json.dumps(result)})
+        obs = {"specialist": "retriever",
+               "result": "hit my step cap without finishing", "tools_used": used}
+        sp.update(output=obs)
+        return obs
+
+
+def run_analyst(state, instruction):
+    """Real analyst: resolve the target repo from the work so far, then reuse
+    run_analysis (your output-schema guardrail). Reuses repo_detail too."""
+    with langfuse.start_as_current_observation(
+            as_type="span", name="specialist:analyst") as sp:
+        # 1. Which repo? Pull the name from the instruction + scratchpad.
+        resolve_sys = (
+            "Given the INSTRUCTION and the WORK SO FAR, output the EXACT repository "
+            "name to analyse. Respond ONLY as JSON: {\"name\": \"<repo name>\"}. "
+            "If no repo is identifiable, use {\"name\": \"\"}.")
+        work = json.dumps(state["scratchpad"], ensure_ascii=False)
+        try:
+            completion = client.chat.completions.create(
+                model="openai/gpt-oss-20b",
+                messages=[{"role": "system", "content": resolve_sys},
+                          {"role": "user",
+                           "content": f"INSTRUCTION: {instruction}\n\nWORK SO FAR: {work}"}],
+                response_format={"type": "json_object"}, temperature=0)
+            name = json.loads(
+                completion.choices[0].message.content or "{}").get("name", "").strip()
+        except Exception as e:
+            obs = {"specialist": "analyst",
+                   "result": f"resolve error: {str(e)[:80]}"}
+            sp.update(output=obs)
+            return obs
+
+        if not name:
+            obs = {"specialist": "analyst",
+                   "result": "No repository identified to analyse."}
+            sp.update(output=obs)
+            return obs
+
+        # 2. Fetch it (existing tool) and analyse it (existing guardrail).
+        repo = repo_detail(name)
+        if "error" in repo:
+            obs = {"specialist": "analyst",
+                   "result": f"Couldn't find repo '{name}'."}
+            sp.update(output=obs)
+            return obs
+
+        analysis = run_analysis(repo)
+        if analysis is None:
+            obs = {"specialist": "analyst",
+                   "result": f"Could not produce a valid analysis for '{name}'."}
+        else:
+            obs = {"specialist": "analyst", "result": f"Analysis of {name}.",
+                   "analysis": analysis.model_dump()}
+        sp.update(input={"name": name}, output=obs)
+        return obs
+
+
+SPECIALISTS = {"retriever": run_retriever, "analyst": run_analyst}
+
+# --- Multi-agent (Layer 2): the same system as a LangGraph StateGraph ---
+
+GRAPH_MAX_TURNS = 6
+
+
+class GraphState(TypedDict):
+    question: str
+    # reducer: node returns append, not replace
+    scratchpad: Annotated[list, operator.add]
+    next: Optional[str]            # "retriever" | "analyst" | "finish"
+    # what the supervisor told the specialist to do
+    instruction: Optional[str]
+    answer: Optional[str]
+    turns: int
+
+
+# Nodes return a PARTIAL state update, not the whole state.
+def supervisor_node(state: GraphState):
+    decision = supervise(state)                     # reuse Layer 1 supervisor
+    if decision["action"] == "finish":
+        return {"next": "finish", "answer": decision["answer"]}
+    return {"next": decision["specialist"],
+            "instruction": decision["instruction"],
+            "turns": state["turns"] + 1}
+
+
+def retriever_node(state: GraphState):
+    return {"scratchpad": [run_retriever(state, state["instruction"])]}
+
+
+def analyst_node(state: GraphState):
+    return {"scratchpad": [run_analyst(state, state["instruction"])]}
+
+
+# The conditional edge out of the supervisor — your Layer 1 router, declared.
+def route(state: GraphState):
+    if state.get("turns", 0) > GRAPH_MAX_TURNS:
+        return "finish"
+    nxt = state.get("next")
+    return nxt if nxt in ("retriever", "analyst") else "finish"
+
+
+_builder = StateGraph(GraphState)
+_builder.add_node("supervisor", supervisor_node)
+_builder.add_node("retriever", retriever_node)
+_builder.add_node("analyst", analyst_node)
+_builder.add_edge(START, "supervisor")
+_builder.add_conditional_edges(
+    "supervisor", route,
+    {"retriever": "retriever", "analyst": "analyst", "finish": END})
+# loop back for the next decision
+_builder.add_edge("retriever", "supervisor")
+_builder.add_edge("analyst", "supervisor")
+graph = _builder.compile()
+
+
+# Non-streaming endpoint for step 2a — prove routing works through the graph.
+@app.get("/agent/graph", dependencies=[Depends(require_api_key)])
+@limiter.limit("20/minute")
+def agent_graph(request: Request, q: str):
+    init = {"question": q, "scratchpad": [], "next": None,
+            "instruction": None, "answer": None, "turns": 0}
+    final = graph.invoke(init, {"recursion_limit": 25})
+    return {"question": q,
+            "answer": final.get("answer") or "Stopped: hit the turn limit.",
+            "outcome": "answered" if final.get("answer") else "degraded",
+            "specialists": [o.get("specialist") for o in final["scratchpad"]]}
+
+# Streaming graph endpoint (step 2b) — same SSE contract as /agent/multi.
+
+
+def graph_events(q: str):
+    init = {"question": q, "scratchpad": [], "next": None,
+            "instruction": None, "answer": None, "turns": 0}
+    current, answer = None, None
+    try:
+        yield sse("step", {"id": "plan", "status": "started"})
+        yield sse("step", {"id": "plan", "status": "completed"})
+        # stream_mode="updates" yields {node_name: state_delta} after each node
+        for update in graph.stream(init, {"recursion_limit": 25},
+                                   stream_mode="updates"):
+            for node, delta in update.items():
+                if node == "supervisor":
+                    nxt = delta.get("next")
+                    if nxt in ("retriever", "analyst"):
+                        current = nxt
+                        yield sse("step", {"id": "route", "status": "completed",
+                                           "specialist": nxt,
+                                           "why": delta.get("instruction", "")})
+                        yield sse("step", {"id": nxt, "status": "started"})
+                    elif nxt == "finish":
+                        answer = delta.get("answer")
+                elif node in ("retriever", "analyst"):
+                    scratch = delta.get("scratchpad") or [{}]
+                    yield sse("step", {"id": node, "status": "completed",
+                                       "outcome": "passed",
+                                       "detail": scratch[-1].get("result")})
+                outcome = "answered" if answer else "degraded"
+        yield sse("step", {"id": "synthesize", "status": "started"})
+        if answer:
+            yield sse("step", {"id": "synthesize", "status": "completed",
+                               "outcome": "passed"})
+        else:
+            yield sse("step", {"id": "synthesize", "status": "failed"})
+        yield sse("answer", {"question": q,
+                             "answer": answer or "Stopped: hit the turn limit.",
+                             "sources": [], "outcome": outcome})
+        yield sse("done", {"outcome": outcome})
+    except Exception as e:
+        print(f"[GRAPH ERR] {type(e).__name__}: {e}", flush=True)
+        yield sse("error", {"code": "internal_error", "step": current or "unknown"})
+
+
+@app.get("/agent/graph/stream", dependencies=[Depends(require_api_key)])
+@limiter.limit("20/minute")
+def agent_graph_stream(request: Request, q: str):
+    return StreamingResponse(
+        graph_events(q),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
