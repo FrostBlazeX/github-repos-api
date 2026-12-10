@@ -176,4 +176,28 @@ guardrails, schema-enforced structured output, distributed tracing for
 latency/token/cost, a blocking evaluation gate in CI, and free-tier cloud
 deployment with managed secrets.
 
-print(graph.get_graph().draw_mermaid())
+## <pre>
+
+config:
+flowchart:
+curve: linear
+
+---
+
+graph TD;
+**start**([<p>__start__</p>]):::first
+supervisor(supervisor)
+retriever(retriever)
+analyst(analyst)
+**end**([<p>__end__</p>]):::last
+**start** --> supervisor;
+analyst --> supervisor;
+retriever --> supervisor;
+supervisor -. &nbsp;finish&nbsp; .-> **end**;
+supervisor -.-> analyst;
+supervisor -.-> retriever;
+classDef default fill:#f2f0ff,line-height:1.2
+classDef first fill-opacity:0
+classDef last fill:#bfb6fc
+
+</pre>
