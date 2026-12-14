@@ -4,17 +4,26 @@ Start the API first (uvicorn main:app), then:  python -I eval_multi.py
 """
 import json
 import requests
+import os
 import sys
+from dotenv import load_dotenv
+
+load_dotenv()  # picks up the same API_KEY the server uses
 
 BASE = "http://127.0.0.1:8000"
 ENDPOINT = sys.argv[1] if len(sys.argv) > 1 else "/agent/multi"
+API_KEY = os.environ.get("API_KEY", "")
 
 
 def run_multi(q):
     """Call /agent/multi, parse the SSE stream.
     Returns {specialists (ordered as dispatched), answer, outcome}."""
     specialists, answer, outcome, event = [], None, None, None
-    with requests.get(f"{BASE}{ENDPOINT}", params={"q": q}, stream=True) as r:
+    headers = {"X-API-Key": API_KEY} if API_KEY else {}
+    with requests.get(f"{BASE}{ENDPOINT}", params={"q": q}, headers=headers, stream=True) as r:
+        if r.status_code != 200:
+            print(f"  !! HTTP {r.status_code}: {r.text[:200]}")
+            return {"specialists": [], "answer": "", "outcome": None}
         for line in r.iter_lines(decode_unicode=True):
             if not line:
                 continue

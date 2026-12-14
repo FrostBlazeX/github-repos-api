@@ -672,14 +672,30 @@ def multi_agent_events(q: str, max_turns: int = 6):
     state = {"question": q, "plan": [], "scratchpad": [],
              "answer": None, "sources": [], "turns": 0}
     current = "plan"
+    degraded = False
     try:
         yield sse("step", {"id": "plan", "status": "started"})
+
+        # INPUT GUARDRAIL: injection gate before any model/tool work (A2)
+        verdict = check_injection(q)
+        if verdict.get("violation") == 1:
+            yield sse("step", {"id": "plan", "status": "completed",
+                               "outcome": "rejected",
+                               "detail": "Request blocked by the input guardrail."})
+            yield sse("answer", {"question": q,
+                                 "answer": "Sorry, I can't help with that request.",
+                                 "sources": [], "outcome": "rejected",
+                                 "reason": "injection"})
+            yield sse("done", {"outcome": "rejected"})
+            return
+        yield sse("step", {"id": "plan", "status": "completed"})
 
         while state["answer"] is None and state["turns"] < max_turns:
             decision = supervise(state)
 
             if decision["action"] == "finish":
                 state["answer"] = decision["answer"]
+                degraded = decision.get("degraded", False)
                 break
 
             spec = decision["specialist"]
@@ -689,15 +705,20 @@ def multi_agent_events(q: str, max_turns: int = 6):
             yield sse("step", {"id": spec, "status": "started"})
             obs = SPECIALISTS[spec](state, decision["instruction"])
             state["scratchpad"].append(obs)
-            yield sse("step", {"id": spec, "status": "completed",
-                               "outcome": "passed", "detail": obs.get("result")})
+            if obs.get("ok", True):
+                yield sse("step", {"id": spec, "status": "completed",
+                                   "outcome": "passed", "detail": obs.get("result")})
+            else:
+                yield sse("step", {"id": spec, "status": "failed",
+                                   "detail": obs.get("result")})
             state["turns"] += 1
 
         current = "synthesize"
-        outcome = "answered" if state["answer"] else "degraded"
+        outcome = "answered" if (
+            state["answer"] and not degraded) else "degraded"
         answer = state["answer"] or "Stopped: hit the turn limit."
         yield sse("step", {"id": "synthesize", "status": "started"})
-        if state["answer"]:
+        if state["answer"] and not degraded:
             yield sse("step", {"id": "synthesize", "status": "completed", "outcome": "passed"})
         else:
             yield sse("step", {"id": "synthesize", "status": "failed"})
@@ -771,11 +792,13 @@ def supervise(state: dict) -> dict:
                 return decision
             # malformed -> finish safely
             return {"action": "finish",
-                    "answer": decision.get("answer") or "I couldn't decide how to proceed."}
+                    "answer": decision.get("answer") or "I couldn't decide how to proceed.",
+                    "degraded": True}
         except Exception as e:
             s.update(metadata={"supervisor_error": str(e)[:200]})
             return {"action": "finish",
-                    "answer": "Sorry, I hit an error deciding how to answer."}
+                    "answer": "Sorry, I hit an error deciding how to answer.",
+                    "degraded": True}
 
 
 def run_retriever(state, instruction, max_steps=4):
@@ -801,7 +824,7 @@ def run_retriever(state, instruction, max_steps=4):
             msg = completion.choices[0].message
             if not msg.tool_calls:                       # done -> real result
                 obs = {"specialist": "retriever",
-                       "result": msg.content, "tools_used": used}
+                       "result": msg.content, "tools_used": used, "ok": True}
                 sp.update(input={"instruction": instruction}, output=obs)
                 return obs
             messages.append({
@@ -812,21 +835,21 @@ def run_retriever(state, instruction, max_steps=4):
                                for c in msg.tool_calls]})
             for call in msg.tool_calls:
                 fn = AVAILABLE_TOOLS.get(call.function.name)
-            try:
-                args = json.loads(call.function.arguments or "{}")
-                with langfuse.start_as_current_observation(
-                        as_type="span", name=f"tool:{call.function.name}") as tsp:
-                    result = (fn(**args) if fn
-                              else {"error": f"unknown tool {call.function.name}"})
-                    tsp.update(input=args, output=result)
-            except Exception as e:
-                result = {
-                    "error": f"tool {call.function.name} failed: {str(e)[:120]}"}
-            used.append(call.function.name)
-            messages.append({"role": "tool", "tool_call_id": call.id,
-                             "content": json.dumps(result)})
+                try:
+                    args = json.loads(call.function.arguments or "{}")
+                    with langfuse.start_as_current_observation(
+                            as_type="span", name=f"tool:{call.function.name}") as tsp:
+                        result = (fn(**args) if fn
+                                  else {"error": f"unknown tool {call.function.name}"})
+                        tsp.update(input=args, output=result)
+                except Exception as e:
+                    result = {
+                        "error": f"tool {call.function.name} failed: {str(e)[:120]}"}
+                used.append(call.function.name)
+                messages.append({"role": "tool", "tool_call_id": call.id,
+                                "content": json.dumps(result)})
         obs = {"specialist": "retriever",
-               "result": "hit my step cap without finishing", "tools_used": used}
+               "result": "hit my step cap without finishing", "tools_used": used, "ok": False}
         sp.update(output=obs)
         return obs
 
@@ -853,13 +876,13 @@ def run_analyst(state, instruction):
                 completion.choices[0].message.content or "{}").get("name", "").strip()
         except Exception as e:
             obs = {"specialist": "analyst",
-                   "result": f"resolve error: {str(e)[:80]}"}
+                   "result": f"resolve error: {str(e)[:80]}", "ok": False}
             sp.update(output=obs)
             return obs
 
         if not name:
             obs = {"specialist": "analyst",
-                   "result": "No repository identified to analyse."}
+                   "result": "No repository identified to analyse.", "ok": False}
             sp.update(output=obs)
             return obs
 
@@ -867,17 +890,17 @@ def run_analyst(state, instruction):
         repo = repo_detail(name)
         if "error" in repo:
             obs = {"specialist": "analyst",
-                   "result": f"Couldn't find repo '{name}'."}
+                   "result": f"Couldn't find repo '{name}'.", "ok": False}
             sp.update(output=obs)
             return obs
 
         analysis = run_analysis(repo)
         if analysis is None:
             obs = {"specialist": "analyst",
-                   "result": f"Could not produce a valid analysis for '{name}'."}
+                   "result": f"Could not produce a valid analysis for '{name}'.", }
         else:
             obs = {"specialist": "analyst", "result": f"Analysis of {name}.",
-                   "analysis": analysis.model_dump()}
+                   "analysis": analysis.model_dump(), "ok": True}
         sp.update(input={"name": name}, output=obs)
         return obs
 
@@ -891,20 +914,19 @@ GRAPH_MAX_TURNS = 6
 
 class GraphState(TypedDict):
     question: str
-    # reducer: node returns append, not replace
     scratchpad: Annotated[list, operator.add]
-    next: Optional[str]            # "retriever" | "analyst" | "finish"
-    # what the supervisor told the specialist to do
+    next: Optional[str]
     instruction: Optional[str]
     answer: Optional[str]
     turns: int
+    degraded: bool
 
 
 # Nodes return a PARTIAL state update, not the whole state.
 def supervisor_node(state: GraphState):
     decision = supervise(state)                     # reuse Layer 1 supervisor
     if decision["action"] == "finish":
-        return {"next": "finish", "answer": decision["answer"]}
+        return {"next": "finish", "answer": decision["answer"], "degraded": decision.get("degraded", False)}
     return {"next": decision["specialist"],
             "instruction": decision["instruction"],
             "turns": state["turns"] + 1}
@@ -945,11 +967,13 @@ graph = _builder.compile()
 @limiter.limit("20/minute")
 def agent_graph(request: Request, q: str):
     init = {"question": q, "scratchpad": [], "next": None,
-            "instruction": None, "answer": None, "turns": 0}
+            "instruction": None, "answer": None, "turns": 0, "degraded": False}
     final = graph.invoke(init, {"recursion_limit": 25})
+    answer = final.get("answer")
+    degraded = final.get("degraded", False)
     return {"question": q,
-            "answer": final.get("answer") or "Stopped: hit the turn limit.",
-            "outcome": "answered" if final.get("answer") else "degraded",
+            "answer": answer or "Stopped: hit the turn limit.",
+            "outcome": "answered" if (answer and not degraded) else "degraded",
             "specialists": [o.get("specialist") for o in final["scratchpad"]]}
 
 # Streaming graph endpoint (step 2b) — same SSE contract as /agent/multi.
@@ -957,12 +981,25 @@ def agent_graph(request: Request, q: str):
 
 def graph_events(q: str):
     init = {"question": q, "scratchpad": [], "next": None,
-            "instruction": None, "answer": None, "turns": 0}
-    current, answer = None, None
+            "instruction": None, "answer": None, "turns": 0, "degraded": False}
+    current, answer, degraded = None, None, False
     try:
         yield sse("step", {"id": "plan", "status": "started"})
+
+        # INPUT GUARDRAIL: injection gate before any model/tool work (A2)
+        verdict = check_injection(q)
+        if verdict.get("violation") == 1:
+            yield sse("step", {"id": "plan", "status": "completed",
+                               "outcome": "rejected",
+                               "detail": "Request blocked by the input guardrail."})
+            yield sse("answer", {"question": q,
+                                 "answer": "Sorry, I can't help with that request.",
+                                 "sources": [], "outcome": "rejected",
+                                 "reason": "injection"})
+            yield sse("done", {"outcome": "rejected"})
+            return
         yield sse("step", {"id": "plan", "status": "completed"})
-        # stream_mode="updates" yields {node_name: state_delta} after each node
+
         for update in graph.stream(init, {"recursion_limit": 25},
                                    stream_mode="updates"):
             for node, delta in update.items():
@@ -976,14 +1013,20 @@ def graph_events(q: str):
                         yield sse("step", {"id": nxt, "status": "started"})
                     elif nxt == "finish":
                         answer = delta.get("answer")
+                        degraded = delta.get("degraded", False)
                 elif node in ("retriever", "analyst"):
-                    scratch = delta.get("scratchpad") or [{}]
-                    yield sse("step", {"id": node, "status": "completed",
-                                       "outcome": "passed",
-                                       "detail": scratch[-1].get("result")})
-                outcome = "answered" if answer else "degraded"
+                    obs = (delta.get("scratchpad") or [{}])[-1]
+                    if obs.get("ok", True):
+                        yield sse("step", {"id": node, "status": "completed",
+                                           "outcome": "passed",
+                                           "detail": obs.get("result")})
+                    else:
+                        yield sse("step", {"id": node, "status": "failed",
+                                           "detail": obs.get("result")})
+
+        outcome = "answered" if (answer and not degraded) else "degraded"
         yield sse("step", {"id": "synthesize", "status": "started"})
-        if answer:
+        if answer and not degraded:
             yield sse("step", {"id": "synthesize", "status": "completed",
                                "outcome": "passed"})
         else:
