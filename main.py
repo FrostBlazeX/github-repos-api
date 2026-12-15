@@ -672,6 +672,7 @@ def multi_agent_events(q: str, max_turns: int = 6):
     state = {"question": q, "plan": [], "scratchpad": [],
              "answer": None, "sources": [], "turns": 0}
     current = "plan"
+    step_seq = 0
     degraded = False
     try:
         yield sse("step", {"id": "plan", "status": "started"})
@@ -699,18 +700,23 @@ def multi_agent_events(q: str, max_turns: int = 6):
                 break
 
             spec = decision["specialist"]
+            step_seq += 1
+            sid = f"{spec}-{step_seq}"
             current = spec
-            yield sse("step", {"id": "route", "status": "completed",
-                               "specialist": spec, "why": decision["instruction"]})
-            yield sse("step", {"id": spec, "status": "started"})
+            why = (decision["instruction"] or "")[:200]
+            yield sse("step", {"id": sid, "agent": spec,
+                               "status": "started", "detail": why})
             obs = SPECIALISTS[spec](state, decision["instruction"])
             state["scratchpad"].append(obs)
-            if obs.get("ok", True):
-                yield sse("step", {"id": spec, "status": "completed",
-                                   "outcome": "passed", "detail": obs.get("result")})
-            else:
-                yield sse("step", {"id": spec, "status": "failed",
-                                   "detail": obs.get("result")})
+            detail = (obs.get("result") or "")[:200]
+            tools = [t for t in (obs.get("tools_used") or [])
+                     if isinstance(t, str)]
+            status = "completed" if obs.get("ok", True) else "failed"
+            step = {"id": sid, "agent": spec, "status": status,
+                    "detail": detail, "tools": tools}
+            if status == "completed":
+                step["outcome"] = "passed"
+            yield sse("step", step)
             state["turns"] += 1
 
         current = "synthesize"
@@ -983,6 +989,7 @@ def graph_events(q: str):
     init = {"question": q, "scratchpad": [], "next": None,
             "instruction": None, "answer": None, "turns": 0, "degraded": False}
     current, answer, degraded = None, None, False
+    step_seq, current_step_id = 0, None
     try:
         yield sse("step", {"id": "plan", "status": "started"})
 
@@ -1006,23 +1013,35 @@ def graph_events(q: str):
                 if node == "supervisor":
                     nxt = delta.get("next")
                     if nxt in ("retriever", "analyst"):
+                        step_seq += 1
+                        # B1: unique per run
+                        current_step_id = f"{nxt}-{step_seq}"
                         current = nxt
-                        yield sse("step", {"id": "route", "status": "completed",
-                                           "specialist": nxt,
-                                           "why": delta.get("instruction", "")})
-                        yield sse("step", {"id": nxt, "status": "started"})
+                        why = (delta.get("instruction") or "")[:200]
+                        yield sse("step", {"id": current_step_id, "agent": nxt,
+                                           "status": "started", "detail": why})
                     elif nxt == "finish":
                         answer = delta.get("answer")
                         degraded = delta.get("degraded", False)
                 elif node in ("retriever", "analyst"):
                     obs = (delta.get("scratchpad") or [{}])[-1]
+                    detail = (obs.get("result") or "")[:200]
+                    tools = [t for t in (obs.get("tools_used") or [])
+                             if isinstance(t, str)]
+                    sid = current_step_id or f"{node}-{step_seq}"
+                    status = "completed" if obs.get("ok", True) else "failed"
+                    step = {"id": sid, "agent": node, "status": status,
+                            "detail": detail, "tools": tools}
+                    if status == "completed":
+                        step["outcome"] = "passed"
+                    yield sse("step", step)
                     if obs.get("ok", True):
                         yield sse("step", {"id": node, "status": "completed",
                                            "outcome": "passed",
-                                           "detail": obs.get("result")})
+                                           "detail": detail, "tools": tools})
                     else:
                         yield sse("step", {"id": node, "status": "failed",
-                                           "detail": obs.get("result")})
+                                           "detail": detail, "tools": tools})
 
         outcome = "answered" if (answer and not degraded) else "degraded"
         yield sse("step", {"id": "synthesize", "status": "started"})

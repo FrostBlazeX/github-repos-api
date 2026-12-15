@@ -32,8 +32,8 @@ def run_multi(q):
             elif line.startswith("data:"):
                 data = json.loads(line.split(":", 1)[1].strip())
                 if (event == "step" and data.get("status") == "started"
-                        and data.get("id") in ("retriever", "analyst")):
-                    specialists.append(data["id"])
+                        and data.get("agent") in ("retriever", "analyst")):
+                    specialists.append(data["agent"])
                 elif event == "answer":
                     answer, outcome = data.get(
                         "answer", ""), data.get("outcome")
