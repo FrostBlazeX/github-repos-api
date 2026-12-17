@@ -555,7 +555,8 @@ def agent(request: Request, q: str, session: str | None = None,
         # OUTPUT GUARDRAIL: wrap the whole loop so a model/tool failure degrades
         # politely instead of throwing a 500.
         try:
-            for step in range(5):                       # safety cap on the loop
+
+            for step in range(5):               # safety cap on reactive tool-call turns
                 completion = client.chat.completions.create(
                     model="openai/gpt-oss-20b",
                     messages=messages,
@@ -609,21 +610,24 @@ def agent(request: Request, q: str, session: str | None = None,
                     with langfuse.start_as_current_observation(
                             as_type="span", name=f"tool:{call.function.name}") as tool_span:
                         if fn is None:
-                            result = {
+                            output = {
                                 "error": f"Unknown tool: {call.function.name}"}
                         else:
-                            result = fn(**args)
-                        tool_span.update(input=args, output=result)
+                            output = fn(**args)
+                        tool_span.update(input=args, output=output)
                     messages.append({
                         "role": "tool",
                         "tool_call_id": call.id,
-                        "content": json.dumps(result),
+                        "content": json.dumps(output),
                     })
 
+            # loop ended without a final answer
+            print("[AGENT] stopped after too many tool calls", flush=True)
             trace.update(output="Stopped after too many tool calls.")
             return {"answer": "Stopped after too many tool calls."}
 
         except Exception as e:
+            print(f"[AGENT ERR] {type(e).__name__}: {e}", flush=True)
             answer = ("Sorry, I'm having trouble answering right now. "
                       "Please try again in a moment.")
             trace.update(output=answer,

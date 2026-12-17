@@ -11,7 +11,7 @@ from dotenv import load_dotenv
 load_dotenv()  # picks up the same API_KEY the server uses
 
 BASE = "http://127.0.0.1:8000"
-ENDPOINT = sys.argv[1] if len(sys.argv) > 1 else "/agent/multi"
+ENDPOINT = sys.argv[1] if len(sys.argv) > 1 else "/agent/graph/stream"
 API_KEY = os.environ.get("API_KEY", "")
 
 
@@ -64,7 +64,7 @@ def check_termination(r):      # unanswerable -> ENDS cleanly, never errors/hang
     return r["outcome"] in ("answered", "degraded")
 
 
-# All repos have 0 stars and no timestamps, so "most popular" or "most recent" is a tie; language is the only field with a clear winner.
+ # all fixture/real repos have 0 stars, so ranking by stars is degenerate; language_breakdown is the only non-degenerate dimension the tools expose, and it forces retriever (find top language + a repo in it) → analyst (analyse it).
 CASES = [
     {"name": "routing: simple fact -> retriever only",
      "q": "how many repositories do I have?", "check": check_routing},
