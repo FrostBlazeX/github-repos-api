@@ -796,10 +796,12 @@ def supervise(state: dict) -> dict:
                 return decision
             if decision.get("action") == "finish":
                 return decision
-            # malformed -> finish safely
+            # malformed -> salvage: a real answer is a clean finish; only
+            # a decision with no answer is actually degraded.
+            answer = decision.get("answer")
             return {"action": "finish",
-                    "answer": decision.get("answer") or "I couldn't decide how to proceed.",
-                    "degraded": True}
+                    "answer": answer or "I couldn't decide how to proceed.",
+                    "degraded": not answer}
         except Exception as e:
             s.update(metadata={"supervisor_error": str(e)[:200]})
             return {"action": "finish",
@@ -903,7 +905,7 @@ def run_analyst(state, instruction):
         analysis = run_analysis(repo)
         if analysis is None:
             obs = {"specialist": "analyst",
-                   "result": f"Could not produce a valid analysis for '{name}'.", }
+                   "result": f"Could not produce a valid analysis for '{name}'.", "ok": False}
         else:
             obs = {"specialist": "analyst", "result": f"Analysis of {name}.",
                    "analysis": analysis.model_dump(), "ok": True}
@@ -988,15 +990,15 @@ def agent_graph(request: Request, q: str):
 def graph_events(q: str):
     init = {"question": q, "scratchpad": [], "next": None,
             "instruction": None, "answer": None, "turns": 0, "degraded": False}
-    current, answer, degraded = None, None, False
+    answer, degraded = None, False
     step_seq, current_step_id = 0, None
     try:
-        yield sse("step", {"id": "plan", "status": "started"})
+        yield sse("step", {"id": "check_question", "status": "started"})
 
         # INPUT GUARDRAIL: injection gate before any model/tool work (A2)
         verdict = check_injection(q)
         if verdict.get("violation") == 1:
-            yield sse("step", {"id": "plan", "status": "completed",
+            yield sse("step", {"id": "check_question", "status": "completed",
                                "outcome": "rejected",
                                "detail": "Request blocked by the input guardrail."})
             yield sse("answer", {"question": q,
@@ -1005,7 +1007,7 @@ def graph_events(q: str):
                                  "reason": "injection"})
             yield sse("done", {"outcome": "rejected"})
             return
-        yield sse("step", {"id": "plan", "status": "completed"})
+        yield sse("step", {"id": "check_question", "status": "completed", "outcome": "passed"})
 
         for update in graph.stream(init, {"recursion_limit": 25},
                                    stream_mode="updates"):
@@ -1016,7 +1018,6 @@ def graph_events(q: str):
                         step_seq += 1
                         # B1: unique per run
                         current_step_id = f"{nxt}-{step_seq}"
-                        current = nxt
                         why = (delta.get("instruction") or "")[:200]
                         yield sse("step", {"id": current_step_id, "agent": nxt,
                                            "status": "started", "detail": why})
@@ -1026,8 +1027,9 @@ def graph_events(q: str):
                 elif node in ("retriever", "analyst"):
                     obs = (delta.get("scratchpad") or [{}])[-1]
                     detail = (obs.get("result") or "")[:200]
-                    tools = [t for t in (obs.get("tools_used") or [])
-                             if isinstance(t, str)]
+                    tools = list(dict.fromkeys(                 # dedupe, keep order
+                        t for t in (obs.get("tools_used") or [])
+                        if isinstance(t, str)))
                     sid = current_step_id or f"{node}-{step_seq}"
                     status = "completed" if obs.get("ok", True) else "failed"
                     step = {"id": sid, "agent": node, "status": status,
@@ -1035,28 +1037,16 @@ def graph_events(q: str):
                     if status == "completed":
                         step["outcome"] = "passed"
                     yield sse("step", step)
-                    if obs.get("ok", True):
-                        yield sse("step", {"id": node, "status": "completed",
-                                           "outcome": "passed",
-                                           "detail": detail, "tools": tools})
-                    else:
-                        yield sse("step", {"id": node, "status": "failed",
-                                           "detail": detail, "tools": tools})
 
         outcome = "answered" if (answer and not degraded) else "degraded"
-        yield sse("step", {"id": "synthesize", "status": "started"})
-        if answer and not degraded:
-            yield sse("step", {"id": "synthesize", "status": "completed",
-                               "outcome": "passed"})
-        else:
-            yield sse("step", {"id": "synthesize", "status": "failed"})
         yield sse("answer", {"question": q,
                              "answer": answer or "Stopped: hit the turn limit.",
                              "sources": [], "outcome": outcome})
         yield sse("done", {"outcome": outcome})
     except Exception as e:
         print(f"[GRAPH ERR] {type(e).__name__}: {e}", flush=True)
-        yield sse("error", {"code": "internal_error", "step": current or "unknown"})
+        yield sse("error", {"code": "internal_error",
+                            "step": current_step_id or "check_question"})
 
 
 @app.get("/agent/graph/stream", dependencies=[Depends(require_api_key)])
